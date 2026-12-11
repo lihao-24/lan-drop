@@ -1,0 +1,6 @@
+/data/
+/.env
+/web/node_modules/
+/web/dist/
+/lan-drop
+.DS_Store

@@ -1,0 +1,13 @@
+services:
+  lan-drop:
+    build: .
+    ports:
+      - "8090:8090"
+    environment:
+      LAN_HOST: ${LAN_HOST:-192.168.3.7}
+      RETENTION_DAYS: ${RETENTION_DAYS:-7}
+      MAX_STORAGE_BYTES: ${MAX_STORAGE_BYTES:-21474836480}
+      ACCESS_PIN: ${ACCESS_PIN:-}
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
