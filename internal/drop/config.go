@@ -12,7 +12,7 @@ import (
 const (
 	DefaultRetentionDays = 7
 	DefaultMaxBytes      = 20 << 30
-	maxChunkBytes        = 8 << 20
+	maxChunkBytes        = 1792 << 10 // 1.75 MiB, below the observed iOS XHR stall at 2 MiB.
 	maxFiles             = 64
 	maxTextBytes         = 256 << 10
 	uploadLifetime       = 24 * time.Hour
@@ -26,6 +26,7 @@ type Config struct {
 	RetentionDays int
 	MaxBytes      int64
 	AccessPIN     string
+	UploadTrace   bool
 }
 
 func ConfigFromEnv() (Config, error) {
@@ -63,5 +64,6 @@ func ConfigFromEnv() (Config, error) {
 		DataDir: get("DATA_DIR", "data"), WebDir: get("WEB_DIR", "web/dist"),
 		Port: strconv.FormatInt(port, 10), LANHost: host, RetentionDays: int(days),
 		MaxBytes: quota, AccessPIN: os.Getenv("ACCESS_PIN"),
+		UploadTrace: os.Getenv("UPLOAD_TRACE") == "1",
 	}, nil
 }

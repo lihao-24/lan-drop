@@ -88,9 +88,13 @@ func (a *App) Handler() http.Handler {
 	api.HandleFunc("GET /api/attachments/{id}", a.serveAttachment)
 	api.HandleFunc("POST /api/uploads/init", a.initUpload)
 	api.HandleFunc("PUT /api/uploads/{id}/chunk/{file}", a.putChunk)
+	api.HandleFunc("GET /api/uploads/{id}/progress/{file}", a.uploadProgress)
 	api.HandleFunc("POST /api/uploads/{id}/complete", a.completeUpload)
 	api.HandleFunc("DELETE /api/uploads/{id}/abort", a.abortUpload)
 	api.HandleFunc("GET /api/ws", a.hub.serve)
+	if a.cfg.UploadTrace {
+		api.HandleFunc("POST /api/debug/upload-trace", uploadTrace)
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/auth", a.login)
@@ -99,8 +103,10 @@ func (a *App) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
-		if strings.HasPrefix(r.URL.Path, "/api/") {
+		if a.cfg.UploadTrace || strings.HasPrefix(r.URL.Path, "/api/") {
 			w.Header().Set("Cache-Control", "no-store")
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/") {
 			if r.Method != http.MethodGet && r.Method != http.MethodHead && !sameOrigin(r) {
 				fail(w, http.StatusForbidden, "请求来源不匹配")
 				return
@@ -186,7 +192,11 @@ func serverError(w http.ResponseWriter, err error) {
 		fail(w, http.StatusNotFound, "内容已删除或不存在")
 		return
 	}
-	log.Print(err)
+	if upload, ok := w.(*uploadLog); ok {
+		upload.failure("server_error", err)
+	} else {
+		log.Print(err)
+	}
 	fail(w, http.StatusInternalServerError, "服务器无法处理请求")
 }
 

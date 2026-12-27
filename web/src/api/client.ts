@@ -28,10 +28,12 @@ export const api = {
   pin: (id: string, pinned: boolean) => request<Message>('/messages/' + id, json('PATCH', { pinned })),
   remove: (id: string) => request<void>('/messages/' + id, { method: 'DELETE' }),
   initUpload: (draft: Draft, files: File[], signal: AbortSignal) =>
-    request<{ id: string; chunk_size: number }>('/uploads/init', json('POST', {
+    request<{ id: string; chunk_size: number; trace?: boolean }>('/uploads/init', json('POST', {
       ...draft,
       files: files.map(file => ({ filename: file.name, size: file.size, mime_type: file.type })),
     }, signal)),
+  uploadProgress: (id: string, index: number, signal: AbortSignal) =>
+    request<{ offset: number; total: number }>('/uploads/' + id + '/progress/' + index, { signal, cache: 'no-store' }),
   completeUpload: (id: string, signal: AbortSignal) =>
     request<Message>('/uploads/' + id + '/complete', { method: 'POST', signal }),
   abortUpload: (id: string) => request<void>('/uploads/' + id + '/abort', { method: 'DELETE' }),

@@ -2,6 +2,17 @@ import { useEffect, useRef, useState } from 'react'
 import { ArrowUp, Image, Paperclip, X } from 'lucide-react'
 import type { useTransfers } from '../hooks/useTransfers'
 import { formatBytes } from '../lib/display'
+import { traceVersion } from '../api/uploadTrace'
+
+const uploadLabel = {
+  starting: '正在准备上传',
+  reading: '读取中',
+  sending: '上传中',
+  confirming: '等待确认',
+  checking: '核对进度中',
+  saving: '正在保存附件',
+  failed: '上传失败',
+}
 
 function Preview({ file }: { file: File }) {
   const [url, setURL] = useState<string>()
@@ -15,12 +26,15 @@ function Preview({ file }: { file: File }) {
 }
 
 export function Composer({ transfers }: { transfers: ReturnType<typeof useTransfers> }) {
-  const imageInput = useRef<HTMLInputElement>(null)
+  const mediaInput = useRef<HTMLInputElement>(null)
   const fileInput = useRef<HTMLInputElement>(null)
   const textarea = useRef<HTMLTextAreaElement>(null)
   const { files, text, setText, sending, progress } = transfers
+  const diagnostic = progress?.diagnostic
   const hasDraft = !!text.trim() || files.length > 0
-  const percent = progress ? Math.round(100 * (progress.total ? progress.sent / progress.total : 1)) : 0
+  const percent = progress?.total ? 100 * progress.sent / progress.total : progress?.phase === 'saving' ? 100 : 0
+  const showRate = progress && progress.bytesPerSecond > 0 &&
+    (progress.phase === 'reading' || progress.phase === 'sending' || progress.phase === 'confirming')
 
   useEffect(() => {
     const input = textarea.current
@@ -34,11 +48,19 @@ export function Composer({ transfers }: { transfers: ReturnType<typeof useTransf
       <form className="composer" onSubmit={event => { event.preventDefault(); transfers.submit() }}>
         {progress && <div className="upload-progress" role="status">
           <div className="upload-meta">
-            <span>{progress.finishing ? '正在保存附件…' : '上传中 · ' + percent + '%'}</span>
-            <span>{!progress.finishing && formatBytes(progress.bytesPerSecond) + '/秒'}</span>
-            {!progress.finishing && <button type="button" className="text-button" onClick={transfers.cancel}>取消</button>}
+            <span>{diagnostic && diagnostic.count > 0 && progress.phase !== 'saving' &&
+              '第 ' + diagnostic.number + '/' + diagnostic.count + ' 片 · '}{uploadLabel[progress.phase]} · {Math.floor(percent)}%</span>
+            <span>{progress.retry > 0 ? '第 ' + progress.retry + ' 次重试'
+              : showRate && formatBytes(progress.bytesPerSecond) + '/秒'}</span>
+            {progress.phase === 'failed'
+              ? <button type="button" className="text-button" onClick={transfers.dismissFailure}>关闭</button>
+              : progress.phase !== 'saving' && <button type="button" className="text-button" onClick={transfers.cancel}>取消</button>}
           </div>
           <progress value={percent} max={100} aria-label="上传进度" />
+          {diagnostic && <div className="upload-meta">
+            <span>{diagnostic.reason || diagnostic.recent || '等待首次读取'}</span>
+            <span>诊断 v{traceVersion}</span>
+          </div>}
         </div>}
         {!!files.length && <div className="staged">
           {files.map((file, index) => <div className="staged-item" key={file.name + ':' + index}>
@@ -50,8 +72,8 @@ export function Composer({ transfers }: { transfers: ReturnType<typeof useTransf
         </div>}
         <div className="composer-row">
           <div className="composer-attach">
-            <input ref={imageInput} className="sr-only" type="file" accept="image/*" multiple tabIndex={-1}
-              aria-label="选择图片" onChange={event => {
+            <input ref={mediaInput} className="sr-only" type="file" accept="image/*,video/*" multiple tabIndex={-1}
+              aria-label="选择照片和视频" onChange={event => {
                 transfers.stage(Array.from(event.target.files ?? []))
                 event.target.value = ''
               }} />
@@ -60,8 +82,8 @@ export function Composer({ transfers }: { transfers: ReturnType<typeof useTransf
                 transfers.stage(Array.from(event.target.files ?? []))
                 event.target.value = ''
               }} />
-            <button type="button" className="icon-button" title="添加图片" aria-label="添加图片"
-              onClick={() => imageInput.current?.click()}><Image size={20} /></button>
+            <button type="button" className="icon-button" title="添加照片和视频" aria-label="添加照片和视频"
+              onClick={() => mediaInput.current?.click()}><Image size={20} /></button>
             <button type="button" className="icon-button" title="添加文件" aria-label="添加文件"
               onClick={() => fileInput.current?.click()}><Paperclip size={20} /></button>
           </div>

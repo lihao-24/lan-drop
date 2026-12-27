@@ -32,6 +32,7 @@ export function useTransfers(name: string, instantPaste: boolean, active: boolea
     }
     pending.current = true
     setSending(true)
+    setProgress(undefined)
     const draft = { content: content.trim() ? content : '', sender_name: name }
     try {
       let message: Message
@@ -40,7 +41,7 @@ export function useTransfers(name: string, instantPaste: boolean, active: boolea
         upload.current = controller
         setProgress({
           sent: 0, total: attachments.reduce((sum, file) => sum + file.size, 0),
-          bytesPerSecond: 0, finishing: false,
+          bytesPerSecond: 0, phase: 'starting', retry: 0,
         })
         message = await uploadFiles(draft, attachments, controller.signal, setProgress)
       } else {
@@ -52,11 +53,18 @@ export function useTransfers(name: string, instantPaste: boolean, active: boolea
       }
       onSent(message)
     } catch (error) {
-      notify(upload.current?.signal.aborted ? '上传已取消' : errorText(error))
+      const cancelled = upload.current?.signal.aborted
+      const message = cancelled ? '上传已取消' : errorText(error)
+      if (!cancelled) {
+        setProgress(p => p?.diagnostic ? {
+          ...p, phase: 'failed', retry: 0, diagnostic: { ...p.diagnostic, reason: message },
+        } : undefined)
+      }
+      notify(message)
     } finally {
       pending.current = false
       upload.current = null
-      setProgress(undefined)
+      setProgress(p => p?.phase === 'failed' ? p : undefined)
       setSending(false)
     }
   }, [name, notify, onSent])
@@ -132,5 +140,6 @@ export function useTransfers(name: string, instantPaste: boolean, active: boolea
     remove: (index: number) => setFiles(current => current.filter((_, i) => i !== index)),
     submit: () => void send(text, files, true),
     cancel: () => upload.current?.abort(),
+    dismissFailure: () => setProgress(undefined),
   }
 }

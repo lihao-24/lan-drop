@@ -12,6 +12,7 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
+	"log"
 	"mime"
 	"net/http"
 	"net/http/httptest"
@@ -74,7 +75,7 @@ func initTestUpload(t *testing.T, h http.Handler, u uploadSpec) string {
 		ID   string `json:"id"`
 		Size int    `json:"chunk_size"`
 	}](t, call(t, h, "POST", "/api/uploads/init", encode(t, u), nil, http.StatusCreated))
-	if !validID(res.ID) || res.Size != maxChunkBytes {
+	if !validID(res.ID) || res.Size != 1_835_008 {
 		t.Fatalf("invalid init response: %+v", res)
 	}
 	return "/api/uploads/" + res.ID
@@ -84,8 +85,15 @@ func putTestChunk(t *testing.T, h http.Handler, path string, file, offset int, b
 	t.Helper()
 	w := call(t, h, "PUT", path+"/chunk/"+strconv.Itoa(file), b,
 		map[string]string{"Upload-Offset": strconv.Itoa(offset)}, status)
-	if status == http.StatusNoContent && w.Header().Get("Upload-Offset") != strconv.Itoa(offset+len(b)) {
-		t.Fatalf("wrong upload offset: %s", w.Header().Get("Upload-Offset"))
+	if status == http.StatusOK {
+		want := offset + len(b)
+		if w.Header().Get("Upload-Offset") != strconv.Itoa(want) || !w.Flushed ||
+			w.Header().Get("Connection") != "" ||
+			w.Header().Get("Content-Length") != strconv.Itoa(w.Body.Len()) ||
+			w.Header().Get("Content-Type") != "application/json" ||
+			decode[struct{ Offset int }](t, w).Offset != want {
+			t.Fatalf("wrong chunk response: %v %s", w.Header(), w.Body)
+		}
 	}
 }
 
@@ -98,7 +106,7 @@ func uploadFixture(t *testing.T, h http.Handler, caption string, names []string,
 	path := initTestUpload(t, h, u)
 	for i, body := range bodies {
 		for offset := 0; offset < len(body); offset += maxChunkBytes {
-			putTestChunk(t, h, path, i, offset, body[offset:min(offset+maxChunkBytes, len(body))], http.StatusNoContent)
+			putTestChunk(t, h, path, i, offset, body[offset:min(offset+maxChunkBytes, len(body))], http.StatusOK)
 		}
 	}
 	return decode[Message](t, call(t, h, "POST", path+"/complete", nil, nil, http.StatusCreated))
@@ -183,9 +191,9 @@ func TestChunkRetryCompleteAbortAndRange(t *testing.T) {
 	putTestChunk(t, h, path, 0, maxChunkBytes, []byte("12345"), 409)
 	putTestChunk(t, h, path, 0, 0, []byte("short"), 400)
 	prefix := bytes.Repeat([]byte("x"), maxChunkBytes)
-	putTestChunk(t, h, path, 0, 0, prefix, 204)
-	putTestChunk(t, h, path, 0, 0, prefix, 204)
-	putTestChunk(t, h, path, 0, maxChunkBytes, []byte("12345"), 204)
+	putTestChunk(t, h, path, 0, 0, prefix, 200)
+	putTestChunk(t, h, path, 0, 0, prefix, 200)
+	putTestChunk(t, h, path, 0, maxChunkBytes, []byte("12345"), 200)
 	result := decode[Message](t, call(t, h, "POST", path+"/complete", nil, nil, 201))
 	retry := decode[Message](t, call(t, h, "POST", path+"/complete", nil, nil, 200))
 	if len(result.Attachments) != 2 || result.ID != retry.ID || result.Attachments[0].ID != retry.Attachments[0].ID {
@@ -205,13 +213,54 @@ func TestChunkRetryCompleteAbortAndRange(t *testing.T) {
 		t.Fatalf("invalid UTF-8 disposition %q: %v", disposition, err)
 	}
 	aborted := initTestUpload(t, h, uploadSpec{Files: []fileSpec{{Filename: "abort.bin", Size: 3}}})
-	putTestChunk(t, h, aborted, 0, 0, []byte("abc"), 204)
+	putTestChunk(t, h, aborted, 0, 0, []byte("abc"), 200)
 	call(t, h, "DELETE", aborted+"/abort", nil, nil, 204)
 	call(t, h, "DELETE", aborted+"/abort", nil, nil, 204)
 	call(t, h, "POST", aborted+"/complete", nil, nil, 404)
 	entries, err := os.ReadDir(filepath.Join(a.cfg.DataDir, "tmp"))
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("staging remains: %v %v", entries, err)
+	}
+}
+
+func TestInterruptedChunkRetryAndPrivateLogs(t *testing.T) {
+	a := testApp(t, "")
+	a.cfg.UploadTrace = true
+	h := a.Handler()
+	var logs bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&logs)
+	spec := uploadSpec{draft: draft{SenderName: "private-device", Content: "private-message"},
+		Files: []fileSpec{{Filename: "private-video.mov", Size: 5}}}
+	path := initTestUpload(t, h, spec)
+	req := httptest.NewRequest("PUT", path+"/chunk/0", strings.NewReader("abc"))
+	req.Header.Set("Upload-Offset", "0")
+	req.Header.Set("Authorization", "Bearer private-token")
+	req.ContentLength = 5
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusServiceUnavailable || w.Header().Get("Upload-Offset") != "" {
+		t.Fatalf("short body returned %d", w.Code)
+	}
+	if decode[struct{ Offset int }](t, call(t, h, "GET", path+"/progress/0", nil, nil, 200)).Offset != 0 {
+		t.Fatal("partial chunk reported as committed")
+	}
+	putTestChunk(t, h, path, 0, 0, []byte("12345"), 200)
+	putTestChunk(t, h, path, 0, 0, []byte("12345"), 200)
+	msg := decode[Message](t, call(t, h, "POST", path+"/complete", nil, nil, 201))
+	res := call(t, h, "GET", "/api/attachments/"+msg.Attachments[0].ID+"?download=1", nil, nil, 200)
+	if res.Body.String() != "12345" {
+		t.Fatal("incorrect data after retry")
+	}
+	for _, field := range []string{"op=init", "op=chunk id=" + msg.ID[:8], "result=receiving",
+		"received=3 error_type=", "status=503 result=copy_failed", "sync_ms=", "status=200 result=stored",
+		"flush_us=", "result=duplicate", "op=complete", "elapsed_ms="} {
+		if !strings.Contains(logs.String(), field) {
+			t.Errorf("missing %q in upload logs", field)
+		}
+	}
+	if strings.Contains(logs.String(), "private-") || strings.Contains(logs.String(), msg.ID) {
+		t.Error("upload logs contain private data or full ID")
 	}
 }
 
@@ -420,4 +469,36 @@ func TestPINAndWebSocketBroadcast(t *testing.T) {
 	if got := read("storage.updated"); got.Storage == nil || got.Storage.UsedBytes != 0 {
 		t.Fatalf("wrong storage event: %+v", got)
 	}
+}
+
+func TestUploadProgressPerFile(t *testing.T) {
+	a := testApp(t, "")
+	h := a.Handler()
+	spec := uploadSpec{Files: []fileSpec{{Filename: "first.bin", Size: maxChunkBytes + 3}, {Filename: "second.bin", Size: 7}}}
+	path := initTestUpload(t, h, spec)
+	check := func(index, want int) {
+		t.Helper()
+		w := call(t, h, "GET", path+"/progress/"+strconv.Itoa(index), nil, nil, 200)
+		got := decode[map[string]int64](t, w)
+		if w.Header().Get("Cache-Control") != "no-store" || len(got) != 2 ||
+			got["offset"] != int64(want) || got["total"] != spec.Files[index].Size {
+			t.Fatalf("wrong progress: %+v %v", got, w.Header())
+		}
+	}
+	check(0, 0)
+	call(t, h, "GET", path+"/progress/2", nil, nil, 400)
+	call(t, h, "GET", path+"/progress/-1", nil, nil, 400)
+	call(t, h, "GET", "/api/uploads/bad/progress/0", nil, nil, 404)
+	first := make([]byte, maxChunkBytes)
+	putTestChunk(t, h, path, 0, 0, first, 200)
+	check(0, maxChunkBytes)
+	check(1, 0)
+	putTestChunk(t, h, path, 0, maxChunkBytes, []byte("end"), 200)
+	check(0, maxChunkBytes+3)
+	w := call(t, h, "PUT", path+"/chunk/0", first, map[string]string{"Upload-Offset": "0"}, 200)
+	if decode[struct{ Offset int }](t, w).Offset != maxChunkBytes+3 {
+		t.Fatal("old duplicate regressed committed offset")
+	}
+	call(t, h, "DELETE", path+"/abort", nil, nil, 204)
+	call(t, h, "GET", path+"/progress/0", nil, nil, 404)
 }

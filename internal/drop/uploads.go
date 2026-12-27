@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -80,6 +81,9 @@ func (a *App) removeStaging(path string) error {
 }
 
 func (a *App) initUpload(w http.ResponseWriter, r *http.Request) {
+	trace := a.newUploadLog(w, r, "init", "")
+	defer trace.finish()
+	w = trace
 	var u uploadSpec
 	if !readJSON(w, r, &u, (maxTextBytes+maxFiles*1280)*6+4096) {
 		return
@@ -88,6 +92,7 @@ func (a *App) initUpload(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "文件信息无效，或该组文件超过容量限制")
 		return
 	}
+	trace.detail += fmt.Sprintf(" files=%d bytes=%d", len(u.Files), u.bytes())
 	a.staging.Lock()
 	defer a.staging.Unlock()
 	root := filepath.Join(a.cfg.DataDir, "tmp")
@@ -112,6 +117,7 @@ func (a *App) initUpload(w http.ResponseWriter, r *http.Request) {
 		remaining -= other.bytes()
 	}
 	id := randomID()
+	trace.id = id[:8]
 	path := filepath.Join(root, id)
 	if err := os.Mkdir(path, 0700); err != nil {
 		serverError(w, err)
@@ -129,11 +135,18 @@ func (a *App) initUpload(w http.ResponseWriter, r *http.Request) {
 		serverError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"id": id, "chunk_size": maxChunkBytes})
+	reply := map[string]any{"id": id, "chunk_size": maxChunkBytes}
+	if a.cfg.UploadTrace {
+		reply["trace"] = true
+	}
+	writeJSON(w, http.StatusCreated, reply)
 }
 
 func (a *App) putChunk(w http.ResponseWriter, r *http.Request) {
 	id, path, ok := a.uploadPath(r)
+	trace := a.newUploadLog(w, r, "chunk", id)
+	defer trace.finish()
+	w = trace
 	if !ok {
 		fail(w, http.StatusNotFound, "上传任务不存在")
 		return
@@ -144,70 +157,169 @@ func (a *App) putChunk(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "分片位置无效")
 		return
 	}
+	trace.beginChunk(idx, offset, r.ContentLength)
+	// Release the upload lock before flushing so a lost reply cannot block a probe.
+	committed := a.storeChunk(trace, r, id, path, idx, offset)
+	if committed == 0 {
+		return // An error response was already written.
+	}
+	body := []byte(fmt.Sprintf(`{"offset":%d}`, committed))
+	w.Header().Set("Upload-Offset", strconv.FormatInt(committed, 10))
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write(body); err != nil {
+		trace.failure("response_failed", err)
+		return
+	}
+	start := time.Now()
+	err := http.NewResponseController(trace.ResponseWriter).Flush()
+	if err != nil && !errors.Is(err, http.ErrNotSupported) {
+		trace.failure("flush_failed", err)
+	} else if err == nil && trace.verbose {
+		trace.detail += fmt.Sprintf(" flush_us=%d", time.Since(start).Microseconds())
+	}
+}
+
+func (a *App) storeChunk(w *uploadLog, r *http.Request, id, path string, idx int, offset int64) int64 {
 	lock := a.uploadLock(id)
 	lock.Lock()
 	defer lock.Unlock()
 	u, err := loadUpload(path)
 	if err != nil {
 		serverError(w, err)
-		return
+		return 0
 	}
 	if idx >= len(u.Files) || offset >= u.Files[idx].Size {
 		fail(w, http.StatusBadRequest, "分片超出文件范围")
-		return
+		return 0
 	}
 	size := min(int64(maxChunkBytes), u.Files[idx].Size-offset)
 	if r.ContentLength != size {
+		w.result = "size_mismatch"
 		fail(w, http.StatusBadRequest, "分片大小不匹配")
-		return
+		return 0
 	}
 	part, err := os.OpenFile(filepath.Join(path, "parts", strconv.Itoa(idx)), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		serverError(w, err)
-		return
+		return 0
 	}
 	defer part.Close()
 	info, err := part.Stat()
 	if err != nil {
 		serverError(w, err)
-		return
+		return 0
 	}
 	if info.Size() < offset {
+		w.result = "offset_gap"
 		fail(w, http.StatusConflict, "前面的分片尚未上传")
-		return
+		return 0
 	}
 	if info.Size() >= offset+size {
 		if _, err := io.CopyN(io.Discard, r.Body, size); err != nil {
-			fail(w, http.StatusBadRequest, "分片传输中断")
-			return
+			w.failure("duplicate_interrupted", err)
+			fail(w, http.StatusServiceUnavailable, "分片传输中断")
+			return 0
 		}
+		// Reconfirm durability even if this is a retry after a process restart.
+		if err := part.Sync(); err != nil {
+			w.failure("sync_failed", err)
+			fail(w, http.StatusServiceUnavailable, "文件暂时无法写入磁盘")
+			return 0
+		}
+		w.result = "duplicate"
 	} else {
 		if _, err := part.Seek(offset, io.SeekStart); err != nil {
 			serverError(w, err)
-			return
+			return 0
 		}
-		_, err := io.CopyN(part, r.Body, size)
+		n, err := io.CopyN(part, r.Body, size)
+		w.detail += fmt.Sprintf(" received=%d", n)
+		failure := "copy_failed"
 		if err == nil {
+			start := time.Now()
 			err = part.Sync()
+			if w.verbose {
+				w.detail += fmt.Sprintf(" sync_ms=%d", time.Since(start).Milliseconds())
+			}
+			failure = "sync_failed"
 		}
 		if err != nil {
+			w.failure(failure, err)
 			_ = part.Truncate(offset)
 			// A short body is safe for the client to retry at the same offset.
 			fail(w, http.StatusServiceUnavailable, "分片传输中断或暂时无法写入磁盘")
-			return
+			return 0
 		}
+		w.result = "stored"
 	}
 	now := time.Now()
 	if err := os.Chtimes(path, now, now); err != nil {
 		serverError(w, err)
+		return 0
+	}
+	return max(info.Size(), offset+size)
+}
+
+func (a *App) uploadProgress(w http.ResponseWriter, r *http.Request) {
+	id, path, ok := a.uploadPath(r)
+	trace := a.newUploadLog(w, r, "progress", id)
+	defer trace.finish()
+	if !ok {
+		fail(trace, http.StatusNotFound, "上传任务不存在")
 		return
 	}
-	w.Header().Set("Upload-Offset", strconv.FormatInt(offset+size, 10))
-	w.WriteHeader(http.StatusNoContent)
+	lock := a.uploadLock(id)
+	lock.Lock()
+	defer lock.Unlock()
+	u, err := loadUpload(path)
+	if err != nil {
+		serverError(trace, err)
+		return
+	}
+	idx, err := strconv.Atoi(r.PathValue("file"))
+	if err != nil || idx < 0 || idx >= len(u.Files) {
+		fail(trace, http.StatusBadRequest, "文件序号无效")
+		return
+	}
+	total := u.Files[idx].Size
+	var offset int64
+	// PUTs are contiguous and serialized. Re-sync on this exceptional path and
+	// exclude any partial chunk left by an interrupted process.
+	part, err := os.OpenFile(filepath.Join(path, "parts", strconv.Itoa(idx)), os.O_RDWR, 0)
+	if err == nil {
+		defer part.Close()
+		if err := part.Sync(); err != nil {
+			serverError(trace, err)
+			return
+		}
+		info, err := part.Stat()
+		if err != nil {
+			serverError(trace, err)
+			return
+		}
+		offset = info.Size()
+		if offset > total {
+			fail(trace, http.StatusConflict, "文件分片大小异常")
+			return
+		}
+		if offset != total {
+			offset -= offset % maxChunkBytes
+		}
+	} else if !os.IsNotExist(err) {
+		serverError(trace, err)
+		return
+	}
+	trace.detail += fmt.Sprintf(" file=%d offset=%d total=%d", idx, offset, total)
+	writeJSON(trace, http.StatusOK, map[string]int64{"offset": offset, "total": total})
 }
 
 func (a *App) abortUpload(w http.ResponseWriter, r *http.Request) {
 	id, path, ok := a.uploadPath(r)
+	trace := a.newUploadLog(w, r, "abort", id)
+	defer trace.finish()
+	w = trace
 	if !ok {
 		fail(w, http.StatusNotFound, "上传任务不存在")
 		return
@@ -224,6 +336,9 @@ func (a *App) abortUpload(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) completeUpload(w http.ResponseWriter, r *http.Request) {
 	id, path, ok := a.uploadPath(r)
+	trace := a.newUploadLog(w, r, "complete", id)
+	defer trace.finish()
+	w = trace
 	if !ok {
 		fail(w, http.StatusNotFound, "上传任务不存在")
 		return
@@ -234,6 +349,7 @@ func (a *App) completeUpload(w http.ResponseWriter, r *http.Request) {
 
 	m, err := a.db.message(id)
 	if err == nil {
+		trace.result = "duplicate"
 		writeJSON(w, http.StatusOK, m)
 		return
 	}

@@ -101,7 +101,8 @@ svg { flex: none; }
 .staged-item .icon-button { width: 27px; height: 28px; }
 .upload-progress { padding: 4px 4px 7px; }
 .upload-meta { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.upload-meta span:nth-child(2) { margin-left: auto; }
+.upload-meta span:nth-child(2) { margin-left: auto; white-space: nowrap; }
+.upload-meta .text-button { flex: none; }
 progress { display: block; width: 100%; height: 4px; border: 0; accent-color: var(--accent); border-radius: 4px; overflow: hidden; background: var(--soft); }
 progress::-webkit-progress-bar { background: var(--soft); }
 progress::-webkit-progress-value { background: var(--accent); }
@@ -158,6 +159,8 @@ progress::-moz-progress-bar { background: var(--accent); }
   .search { width: 100%; }
   .search input { font-size: 16px; }
   .composer-shell { padding-bottom: max(8px, env(safe-area-inset-bottom)); }
+  .composer-attach { gap: 4px; }
+  .composer-attach .icon-button { width: 44px; }
 }
 @media (max-width: 440px) {
   .brand-icon { width: 35px; height: 35px; border-radius: 10px; }
@@ -170,7 +173,6 @@ progress::-moz-progress-bar { background: var(--accent); }
   .device-name { max-width: 55px; font-size: 12px; }
   .message-card { padding: 8px 8px 10px; }
   .composer-row { gap: 5px; }
-  .composer-attach .icon-button { width: 31px; }
   .send-button { min-width: 41px; padding-inline: 8px; }
   .send-button span { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
 }
